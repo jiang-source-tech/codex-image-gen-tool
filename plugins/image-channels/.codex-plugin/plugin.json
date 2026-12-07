@@ -1,0 +1,21 @@
+{
+  "name": "image-channels",
+  "version": "1.2.0",
+  "description": "在 Windows 配置和切换 OpenAI Images 兼容渠道，并在 Codex 对话内生成图片。",
+  "requires_local_executor": true,
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "生图渠道",
+    "shortDescription": "在聊天里选择渠道生成图片",
+    "longDescription": "在 Windows 工作台添加渠道和模型。直接在 Codex 聊天里点选默认模型，也可在单次出图前点选渠道和模型。",
+    "developerName": "本地插件",
+    "category": "Productivity",
+    "capabilities": ["Interactive", "Read", "Write"],
+    "defaultPrompt": [
+      "打开生图渠道设置",
+      "在聊天里打开生图模型选择器",
+      "用当前生图渠道生成一张水墨山景"
+    ]
+  }
+}

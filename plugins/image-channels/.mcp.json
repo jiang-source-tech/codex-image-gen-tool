@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "image_channels": {
+      "command": "cmd.exe",
+      "cwd": ".",
+      "args": ["/d", "/s", "/c", "call", "launch-mcp.cmd"],
+      "startup_timeout_sec": 10,
+      "tool_timeout_sec": 450
+    }
+  }
+}

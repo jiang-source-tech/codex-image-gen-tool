@@ -1,0 +1,15 @@
+{
+  "name": "image-channels-local",
+  "interface": {
+    "displayName": "本地生图插件"
+  },
+  "plugins": [
+    {
+      "name": "image-channels",
+      "source": {
+        "source": "local",
+        "path": "./plugins/image-channels"
+      }
+    }
+  ]
+}
