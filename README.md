@@ -17,6 +17,14 @@ codex plugin add image-channels@image-channels-local
 - 用当前模型出图时，可以说「生成一张水墨山景」。
 - 为本次出图选择模型时，可以说「帮我生成一张水墨山景，先让我选择模型」。
 
+## 使用参考图
+
+在聊天里说「让我选一张参考图，保留构图，改成水彩画」，然后在弹出的窗口里选择一张 PNG 或 JPEG。也可以直接在消息里指定本机图片的完整路径。取消选图就会停止本次生成。
+
+在 Windows 生图工作台，点击提示词下方的「选择参考图」。确认缩略图后，点击「使用参考图生成」。工作台会保留这张图，直到你更换、移除或关闭窗口。
+
+生成时，插件会把参考图原文件和提示词发送给当前渠道。渠道和模型需要支持 `/images/edits`。移除参考图后，插件会恢复使用 `/images/generations`。
+
 ## 从源码构建
 
 仓库包含可运行的 Windows 插件。修改 `src/` 里的 C# 源码后，在仓库根目录执行下方命令，会重新生成 `plugins/image-channels/bin/ImageChannels.exe`。构建使用 Windows 自带的 .NET Framework C# 编译器。

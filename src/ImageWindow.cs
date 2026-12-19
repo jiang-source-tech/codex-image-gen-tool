@@ -68,7 +68,9 @@ public sealed class ImageWindow : WorkbenchForm
     private readonly PictureBox preview = new PictureBox { BackColor = Edge, SizeMode = PictureBoxSizeMode.Zoom };
     private readonly Label status;
     private readonly Label caption;
-    private readonly Button manage, generate, export;
+    private readonly Button manage, generate, export, pick, remove;
+    private readonly PictureBox thumbnail = new PictureBox { BackColor = Edge, SizeMode = PictureBoxSizeMode.Zoom };
+    private ReferenceImage reference;
     private bool loading, busy;
     private ChannelManager manager;
     private Channel Current { get { return channels.SelectedItem as Channel; } }
@@ -84,7 +86,21 @@ public sealed class ImageWindow : WorkbenchForm
         Place(models, 284, 86, 451, 30);
         Place(new Panel { BackColor = Edge }, 25, 133, 850, 1);
         LabelAt("提示词", 25, 153, 288, 22);
-        Place(prompt, 25, 180, 287, 319);
+        Place(prompt, 25, 180, 287, 224);
+        Place(thumbnail, 25, 421, 78, 78);
+        LabelAt("参考图（可选）", 115, 425, 197, 24);
+        pick = ButtonAt("选择参考图", 115, 461, 116);
+        remove = ButtonAt("移除", 240, 461, 72);
+        pick.Click += (sender, args) =>
+        {
+            try
+            {
+                var selected = ReferenceImage.Pick(this);
+                if (selected != null) SetReference(selected);
+            }
+            catch (Exception error) { status.Text = Program.Message(error); }
+        };
+        remove.Click += (sender, args) => SetReference(null);
         generate = ButtonAt("生成图片", 25, 513, 287, true);
         status = LabelAt("", 25, 558, 287, 55);
         caption = LabelAt("预览", 336, 153, 537, 24);
@@ -109,7 +125,11 @@ public sealed class ImageWindow : WorkbenchForm
             try { Reload(); }
             catch (Exception error) { status.Text = Program.Message(error); }
         };
-        FormClosed += (sender, args) => { if (preview.Image != null) preview.Image.Dispose(); };
+        FormClosed += (sender, args) =>
+        {
+            if (preview.Image != null) preview.Image.Dispose();
+            if (thumbnail.Image != null) thumbnail.Image.Dispose();
+        };
         Reload();
     }
 
@@ -177,8 +197,31 @@ public sealed class ImageWindow : WorkbenchForm
         UpdateButtons();
     }
 
+    private void SetReference(ReferenceImage selected)
+    {
+        Image next = null;
+        if (selected != null)
+        {
+            using (var stream = new System.IO.MemoryStream(selected.Bytes))
+            using (var image = Image.FromStream(stream))
+            {
+                var scale = 156.0 / Math.Max(image.Width, image.Height);
+                next = new Bitmap(image, Math.Max(1, (int)(image.Width * scale)), Math.Max(1, (int)(image.Height * scale)));
+            }
+        }
+        var previous = thumbnail.Image;
+        thumbnail.Image = next;
+        if (previous != null) previous.Dispose();
+        reference = selected;
+        pick.Text = reference == null ? "选择参考图" : "更换参考图";
+        generate.Text = reference == null ? "生成图片" : "使用参考图生成";
+        UpdateButtons();
+    }
+
     private void UpdateButtons()
     {
+        pick.Enabled = !busy;
+        remove.Enabled = !busy && reference != null;
         channels.Enabled = !busy && channels.Items.Count > 0;
         models.Enabled = !busy && models.Items.Count > 0;
         manage.Enabled = !busy;
@@ -195,7 +238,7 @@ public sealed class ImageWindow : WorkbenchForm
         status.Text = "正在使用 " + channel.Model + " 生成…";
         try
         {
-            var image = await ImageApi.Generate(channel, prompt.Text.Trim());
+            var image = await ImageApi.Generate(channel, prompt.Text.Trim(), reference: reference);
             if (IsDisposed) { image.Dispose(); return; }
             var previous = preview.Image;
             preview.Image = image;

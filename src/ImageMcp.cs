@@ -87,7 +87,7 @@ public sealed class ImageMcp
                     protocolVersion = version == "2024-11-05" || version == "2025-03-26" || version == "2025-06-18"
                         ? version : "2025-11-25",
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "image-channels", version = "1.2.0" }
+                    serverInfo = new { name = "image-channels", version = "1.3.0" }
                 };
                 break;
             case "ping":
@@ -106,6 +106,8 @@ public sealed class ImageMcp
                     Tool("generate_image", "通过指定渠道生成一张图并保存为 PNG。省略渠道时使用面板当前选中的渠道。",
                         new Dictionary<string, object> {
                             { "prompt", Text("用户的生图提示词。") },
+                            { "reference_path", Text("用户指定的 PNG 或 JPEG 参考图绝对路径。将图片发送至所选渠道。") },
+                            { "choose_reference", new { type = "boolean", description = "打开 Windows 文件选择器，让用户选择本次参考图。与 reference_path 二选一。" } },
                             { "output_path", Text("现有输出目录中的绝对 Windows 文件路径，必须以 .png 结尾且文件尚不存在。") },
                             { "channel", Text("可选。面板中已保存的渠道名。") },
                             { "model", Text("可选。所选渠道已保存的模型 ID。留空时使用该渠道上次选中的模型。") },
@@ -170,7 +172,25 @@ public sealed class ImageMcp
                     channel = picked.Name;
                     model = picked.Model;
                 }
-                var chosen = Program.GenerateToFile(store, channel, prompt, output, StringField(arguments, "size"), model);
+                ReferenceImage reference = null;
+                if (arguments.ContainsKey("reference_path"))
+                {
+                    var path = StringField(arguments, "reference_path");
+                    if (string.IsNullOrWhiteSpace(path) || !IsAbsoluteWindowsPath(path))
+                        throw new ArgumentException("请提供参考图的绝对路径。");
+                    reference = ReferenceImage.Load(path);
+                }
+                if (arguments.TryGetValue("choose_reference", out choose) && object.Equals(choose, true))
+                {
+                    if (reference != null) throw new ArgumentException("请只使用一种参考图选择方式。");
+                    var picker = new Task<ReferenceImage>(() => ReferenceImage.Pick(null));
+                    var thread = new Thread(() => picker.RunSynchronously());
+                    thread.SetApartmentState(ApartmentState.STA);
+                    thread.Start();
+                    reference = picker.GetAwaiter().GetResult();
+                    if (reference == null) return Cancelled();
+                }
+                var chosen = Program.GenerateToFile(store, channel, prompt, output, StringField(arguments, "size"), model, reference);
                 return TextResult(json.Serialize(new { path = output, channel = chosen.Name, model = chosen.Model }), false);
             default:
                 throw new ArgumentException("找不到工具：" + tool);

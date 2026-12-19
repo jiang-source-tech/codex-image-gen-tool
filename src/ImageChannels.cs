@@ -81,6 +81,36 @@ public class ChannelStore
     }
 }
 
+public sealed class ReferenceImage
+{
+    public byte[] Bytes { get; private set; }
+    public string Format { get; private set; }
+
+    public static ReferenceImage Load(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+        using (var stream = new MemoryStream(bytes))
+        {
+            try
+            {
+                using (var image = Image.FromStream(stream, true, true))
+                {
+                    if (image.RawFormat.Equals(ImageFormat.Png)) return new ReferenceImage { Bytes = bytes, Format = "png" };
+                    if (image.RawFormat.Equals(ImageFormat.Jpeg)) return new ReferenceImage { Bytes = bytes, Format = "jpeg" };
+                }
+            }
+            catch (ArgumentException) { }
+        }
+        throw new ArgumentException("请选择有效的 PNG 或 JPEG 参考图。");
+    }
+
+    public static ReferenceImage Pick(IWin32Window owner)
+    {
+        using (var dialog = new OpenFileDialog { Title = "选择参考图", Filter = "参考图|*.png;*.jpg;*.jpeg" })
+            return dialog.ShowDialog(owner) == DialogResult.OK ? Load(dialog.FileName) : null;
+    }
+}
+
 public static class ImageApi
 {
     private static readonly HttpClient Generation = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
@@ -137,17 +167,29 @@ public static class ImageApi
         throw new InvalidOperationException("渠道返回 HTTP " + (int)response.StatusCode + "。 " + message);
     }
 
-    public static async Task<Bitmap> Generate(Channel channel, string prompt, string size = null)
+    public static async Task<Bitmap> Generate(Channel channel, string prompt, string size = null, ReferenceImage reference = null)
     {
         if (string.IsNullOrWhiteSpace(prompt)) throw new ArgumentException("请填写提示词。");
         string key = ChannelStore.Unprotect(channel.EncryptedKey);
         var json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-        using (var request = new HttpRequestMessage(HttpMethod.Post, Endpoint(channel.BaseUrl)))
+        var endpoint = Endpoint(channel.BaseUrl);
+        if (reference != null) endpoint = new Uri(endpoint, "edits");
+        using (var request = new HttpRequestMessage(HttpMethod.Post, endpoint))
         {
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
             var payload = new Dictionary<string, string> { { "model", channel.Model }, { "prompt", prompt } };
             if (!string.IsNullOrWhiteSpace(size)) payload.Add("size", size.Trim());
-            request.Content = new StringContent(json.Serialize(payload), Encoding.UTF8, "application/json");
+            if (reference == null)
+                request.Content = new StringContent(json.Serialize(payload), Encoding.UTF8, "application/json");
+            else
+            {
+                var form = new MultipartFormDataContent();
+                request.Content = form;
+                foreach (var field in payload) form.Add(new StringContent(field.Value, Encoding.UTF8), field.Key);
+                var file = new ByteArrayContent(reference.Bytes);
+                file.Headers.ContentType = new MediaTypeHeaderValue("image/" + reference.Format);
+                form.Add(file, "image", "reference." + reference.Format);
+            }
             using (var response = await Generation.SendAsync(request).ConfigureAwait(false))
             {
                 var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
@@ -206,7 +248,7 @@ public static class Program
     }
 
     public static Channel GenerateToFile(ChannelStore store, string channelName, string prompt, string output,
-        string size = null, string model = null)
+        string size = null, string model = null, ReferenceImage reference = null)
     {
         var settings = store.Load();
         var requested = string.IsNullOrWhiteSpace(channelName) ? settings.Active : channelName;
@@ -223,7 +265,7 @@ public static class Program
         if (!Directory.Exists(Path.GetDirectoryName(Path.GetFullPath(output))))
             throw new DirectoryNotFoundException("输出目录不存在，请先创建目录。");
         if (File.Exists(output)) throw new IOException("输出文件已存在。请选择一个新文件名。");
-        using (var image = ImageApi.Generate(channel, prompt, size).GetAwaiter().GetResult())
+        using (var image = ImageApi.Generate(channel, prompt, size, reference).GetAwaiter().GetResult())
         using (var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write))
             image.Save(file, ImageFormat.Png);
         return channel;
