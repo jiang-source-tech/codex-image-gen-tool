@@ -1,10 +1,12 @@
 ---
 name: image-channels
-description: Use for generating images with the user's saved Windows image channels, opening image channel settings, or listing and choosing an OpenAI Images compatible provider in Codex.
+description: Use first for ordinary image generation requests with the user's saved Windows image channels, opening image channel settings, or listing and choosing an OpenAI Images compatible provider in Codex. Do not use the built-in imagegen tool for ordinary requests when this plugin is enabled.
 ---
 
 Use the plugin's `image_channels` tools for the user's saved image channels.
 
+- Routing rule: when the user says "生成图片", "生图", "画一张", or equivalent and does not explicitly request the built-in `imagegen` tool, use this plugin's `generate_image` tool. Do not call the built-in imagegen tool for that request.
+- Keep this plugin's saved channel and model as the image generation configuration. Do not ask the user to configure `imagegen`; the built-in skill has no plugin-overridable provider setting.
 - To configure API credentials, call `open_channel_settings`. The user enters credentials and adds models in the Windows channel manager. The workbench's channel and model dropdowns set the defaults for later calls. Never ask for a key in chat.
 - To find saved channels, model IDs, and defaults, call `list_channels`.
 - When the user asks to open a picker, change their default, or choose a model in the chat, call `choose_image_model`. It presents a native form and saves the confirmed selection. Only use the Windows workbench when the user requests it or no chat form is available.

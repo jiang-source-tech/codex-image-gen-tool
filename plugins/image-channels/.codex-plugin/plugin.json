@@ -1,7 +1,7 @@
 {
   "name": "image-channels",
-  "version": "1.3.0",
-  "description": "在 Windows 配置和切换 OpenAI Images 兼容渠道，并在 Codex 对话内生成图片。",
+  "version": "1.3.1",
+  "description": "在 Windows 配置和切换 OpenAI Images 兼容渠道，并优先使用本插件在 Codex 对话内生成图片。",
   "requires_local_executor": true,
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
