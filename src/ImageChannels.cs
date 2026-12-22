@@ -273,8 +273,8 @@ public static class CodexConfig
     private static void Backup(string path)
     {
         if (!File.Exists(path)) return;
-        var backup = path + ".bak-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
-        File.Copy(path, backup, false);
+        var backup = path + ".bak";
+        File.Copy(path, backup, true);
     }
 
     private static void AtomicWrite(string path, string text)
