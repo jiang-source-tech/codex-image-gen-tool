@@ -9,6 +9,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -229,6 +230,64 @@ public static class ImageApi
     public class ErrorEntry { public string message { get; set; } }
     public class ModelResponse { public List<ModelEntry> data { get; set; } }
     public class ModelEntry { public string id { get; set; } }
+}
+
+public static class CodexConfig
+{
+    public static void SyncOpenAi(string baseUrl, string apiKey)
+    {
+        var root = Environment.GetEnvironmentVariable("CODEX_HOME");
+        if (string.IsNullOrWhiteSpace(root))
+            root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
+        Directory.CreateDirectory(root);
+        var configPath = Path.Combine(root, "config.toml");
+        var authPath = Path.Combine(root, "auth.json");
+        if (!File.Exists(configPath)) throw new FileNotFoundException("找不到 Codex 配置文件。", configPath);
+
+        var config = File.ReadAllText(configPath, Encoding.UTF8);
+        config = SetTopLevel(config, "model_provider", "openai");
+        config = SetTopLevel(config, "openai_base_url", baseUrl.TrimEnd('/'));
+        Backup(configPath);
+        AtomicWrite(configPath, config);
+
+        var auth = new Dictionary<string, object>();
+        if (File.Exists(authPath))
+        {
+            var existing = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(authPath, Encoding.UTF8))
+                as Dictionary<string, object>;
+            if (existing != null) auth = existing;
+        }
+        auth["OPENAI_API_KEY"] = apiKey;
+        Backup(authPath);
+        AtomicWrite(authPath, new JavaScriptSerializer().Serialize(auth));
+    }
+
+    private static string SetTopLevel(string text, string key, string value)
+    {
+        var line = key + " = \"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+        var pattern = new Regex(@"(?m)^" + Regex.Escape(key) + @"\s*=.*(?:\r?\n|$)");
+        if (pattern.IsMatch(text)) return pattern.Replace(text, line + Environment.NewLine, 1);
+        return line + Environment.NewLine + text;
+    }
+
+    private static void Backup(string path)
+    {
+        if (!File.Exists(path)) return;
+        var backup = path + ".bak-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+        File.Copy(path, backup, false);
+    }
+
+    private static void AtomicWrite(string path, string text)
+    {
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temp, text, new UTF8Encoding(false));
+            if (File.Exists(path)) File.Replace(temp, path, null);
+            else File.Move(temp, path);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
 }
 
 public static class Program

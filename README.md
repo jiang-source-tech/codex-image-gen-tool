@@ -21,6 +21,8 @@ codex plugin add image-channels@image-channels-local
 
 安装本插件后，普通的「生图」「生成图片」「画一张」请求会优先使用插件里保存的渠道和模型。插件不能修改 Codex 内置 `imagegen` 技能的配置，也不能关闭内置工具；如果你明确要求使用内置 `imagegen`，Codex 仍可以按你的要求使用它。
 
+在「管理渠道」里点击「同步到 Codex」，可以把当前渠道的 Base URL 和 API Key 写入 Codex 的 OpenAI provider，并将当前 provider 切换为 `openai`。这会同时影响 Codex 的普通模型请求和内置 `imagegen`。同步前会自动备份 `config.toml` 和 `auth.json`，完成后需要重启 Codex。
+
 ## 使用参考图
 
 在聊天里说「让我选一张参考图，保留构图，改成水彩画」，然后在弹出的窗口里选择一张 PNG 或 JPEG。也可以直接在消息里指定本机图片的完整路径。取消选图就会停止本次生成。

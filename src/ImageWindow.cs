@@ -276,7 +276,7 @@ public sealed class ChannelManager : WorkbenchForm
         { Name = "availableModels", CheckOnClick = true, IntegralHeight = false, HorizontalScrollbar = true };
     private readonly TextBox custom = new TextBox { Name = "customModel" };
     private readonly Label feedback, keyNote;
-    private readonly Button add, openAi, fetch, addModel, save, remove;
+    private readonly Button add, openAi, fetch, addModel, save, remove, syncCodex;
 
     public ChannelManager(ChannelStore store) : base("管理生图渠道", 795, 655)
     {
@@ -301,6 +301,7 @@ public sealed class ChannelManager : WorkbenchForm
         Place(custom, 227, 525, 390, 28);
         addModel = ButtonAt("添加模型", 627, 519, 143);
         feedback = LabelAt("", 227, 558, 543, 40);
+        syncCodex = ButtonAt("同步到 Codex", 227, 605, 160);
         save = ButtonAt("保存渠道", 627, 605, 143, true);
         remove = ButtonAt("删除渠道", 23, 572, 180);
         var close = ButtonAt("关闭", 509, 605, 107);
@@ -329,6 +330,7 @@ public sealed class ChannelManager : WorkbenchForm
             AddManualModel();
         };
         save.Click += (sender, args) => Save();
+        syncCodex.Click += (sender, args) => SyncCodex();
         remove.Click += (sender, args) => Remove();
         close.Click += (sender, args) => Close();
         FormClosing += (sender, args) => { if (!CanDiscard()) args.Cancel = true; };
@@ -412,7 +414,7 @@ public sealed class ChannelManager : WorkbenchForm
     private void SetFetching(bool value)
     {
         fetching = value;
-        foreach (var control in new Control[] { list, name, url, key, options, custom, add, openAi, fetch, addModel, save })
+        foreach (var control in new Control[] { list, name, url, key, options, custom, add, openAi, fetch, addModel, save, syncCodex })
             control.Enabled = !value;
         remove.Enabled = !value && selected != null;
     }
@@ -452,6 +454,24 @@ public sealed class ChannelManager : WorkbenchForm
                 ? updated.Name : settings.Active;
             Commit(items, active, updated);
             feedback.Text = "已保存 " + updated.Name + "。回到工作台即可选择。";
+        }
+        catch (Exception error) { feedback.Text = Program.Message(error); }
+    }
+
+    private void SyncCodex()
+    {
+        try
+        {
+            var baseUrl = url.Text.Trim();
+            var apiKey = SavedKey(baseUrl);
+            if (MessageBox.Show(this,
+                "这会把 Base URL 和 API Key 写入 Codex，并将 Codex 的当前 provider 切换为 OpenAI。\r\n" +
+                "普通聊天和内置 imagegen 都会使用这套配置。现在同步吗？",
+                "同步到 Codex", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            ImageApi.Endpoint(baseUrl);
+            CodexConfig.SyncOpenAi(baseUrl, apiKey);
+            feedback.Text = "已同步到 Codex。请重启 Codex 后生效。";
         }
         catch (Exception error) { feedback.Text = Program.Message(error); }
     }
