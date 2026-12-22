@@ -87,7 +87,7 @@ public sealed class ImageMcp
                     protocolVersion = version == "2024-11-05" || version == "2025-03-26" || version == "2025-06-18"
                         ? version : "2025-11-25",
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "image-channels", version = "1.3.0" }
+                    serverInfo = new { name = "image-channels", version = "1.4.2" }
                 };
                 break;
             case "ping":

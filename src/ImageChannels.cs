@@ -17,11 +17,20 @@ using System.Windows.Forms;
 
 public class Channel
 {
+    public Channel()
+    {
+        SupportsGeneration = true;
+        SupportsReferenceImages = true;
+        SupportsModelDiscovery = true;
+    }
     public string Name { get; set; }
     public string BaseUrl { get; set; }
     public string Model { get; set; }
     public List<string> Models { get; set; }
     public string EncryptedKey { get; set; }
+    public bool SupportsGeneration { get; set; }
+    public bool SupportsReferenceImages { get; set; }
+    public bool SupportsModelDiscovery { get; set; }
     public List<string> ModelIds()
     {
         return (Models ?? new List<string>()).Concat(new[] { Model })
@@ -171,6 +180,9 @@ public static class ImageApi
     public static async Task<Bitmap> Generate(Channel channel, string prompt, string size = null, ReferenceImage reference = null)
     {
         if (string.IsNullOrWhiteSpace(prompt)) throw new ArgumentException("请填写提示词。");
+        if (!channel.SupportsGeneration) throw new InvalidOperationException("此渠道未启用文生图。");
+        if (reference != null && !channel.SupportsReferenceImages)
+            throw new InvalidOperationException("此渠道未启用参考图生图。");
         string key = ChannelStore.Unprotect(channel.EncryptedKey);
         var json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         var endpoint = Endpoint(channel.BaseUrl);
@@ -244,22 +256,50 @@ public static class CodexConfig
         var authPath = Path.Combine(root, "auth.json");
         if (!File.Exists(configPath)) throw new FileNotFoundException("找不到 Codex 配置文件。", configPath);
 
-        var config = File.ReadAllText(configPath, Encoding.UTF8);
-        config = SetTopLevel(config, "model_provider", "openai");
+        var oldConfig = File.ReadAllText(configPath, Encoding.UTF8);
+        var oldAuthExists = File.Exists(authPath);
+        var oldAuth = oldAuthExists ? File.ReadAllText(authPath, Encoding.UTF8) : null;
+        var config = SetTopLevel(oldConfig, "model_provider", "openai");
         config = SetTopLevel(config, "openai_base_url", baseUrl.TrimEnd('/'));
-        Backup(configPath);
-        AtomicWrite(configPath, config);
-
         var auth = new Dictionary<string, object>();
-        if (File.Exists(authPath))
+        if (oldAuthExists)
         {
-            var existing = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(authPath, Encoding.UTF8))
+            var existing = new JavaScriptSerializer().DeserializeObject(oldAuth)
                 as Dictionary<string, object>;
             if (existing != null) auth = existing;
         }
         auth["OPENAI_API_KEY"] = apiKey;
+        var authText = new JavaScriptSerializer().Serialize(auth);
+
+        Backup(configPath);
         Backup(authPath);
-        AtomicWrite(authPath, new JavaScriptSerializer().Serialize(auth));
+        try
+        {
+            AtomicWrite(configPath, config);
+            AtomicWrite(authPath, authText);
+        }
+        catch
+        {
+            AtomicWrite(configPath, oldConfig);
+            if (oldAuthExists) AtomicWrite(authPath, oldAuth);
+            else if (File.Exists(authPath)) File.Delete(authPath);
+            throw;
+        }
+    }
+
+    public static void RestoreBackup()
+    {
+        var root = Environment.GetEnvironmentVariable("CODEX_HOME");
+        if (string.IsNullOrWhiteSpace(root))
+            root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
+        var configPath = Path.Combine(root, "config.toml");
+        var authPath = Path.Combine(root, "auth.json");
+        var configBackup = configPath + ".bak";
+        var authBackup = authPath + ".bak";
+        if (!File.Exists(configBackup) && !File.Exists(authBackup))
+            throw new FileNotFoundException("没有找到可恢复的 Codex 备份。");
+        if (File.Exists(configBackup)) AtomicWrite(configPath, File.ReadAllText(configBackup, Encoding.UTF8));
+        if (File.Exists(authBackup)) AtomicWrite(authPath, File.ReadAllText(authBackup, Encoding.UTF8));
     }
 
     private static string SetTopLevel(string text, string key, string value)

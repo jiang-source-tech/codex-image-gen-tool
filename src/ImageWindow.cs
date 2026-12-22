@@ -220,12 +220,13 @@ public sealed class ImageWindow : WorkbenchForm
 
     private void UpdateButtons()
     {
-        pick.Enabled = !busy;
+        pick.Enabled = !busy && (Current == null || Current.SupportsReferenceImages);
         remove.Enabled = !busy && reference != null;
         channels.Enabled = !busy && channels.Items.Count > 0;
         models.Enabled = !busy && models.Items.Count > 0;
         manage.Enabled = !busy;
-        generate.Enabled = !busy && Current != null && models.SelectedItem != null && !string.IsNullOrWhiteSpace(prompt.Text);
+        generate.Enabled = !busy && Current != null && Current.SupportsGeneration &&
+            models.SelectedItem != null && !string.IsNullOrWhiteSpace(prompt.Text);
         export.Enabled = !busy && preview.Image != null;
         prompt.ReadOnly = busy;
     }
@@ -275,8 +276,11 @@ public sealed class ChannelManager : WorkbenchForm
     private readonly CheckedListBox options = new CheckedListBox
         { Name = "availableModels", CheckOnClick = true, IntegralHeight = false, HorizontalScrollbar = true };
     private readonly TextBox custom = new TextBox { Name = "customModel" };
+    private readonly CheckBox supportsGeneration = new CheckBox { Text = "文生图", Checked = true, AutoSize = true };
+    private readonly CheckBox supportsReference = new CheckBox { Text = "参考图", Checked = true, AutoSize = true };
+    private readonly CheckBox supportsDiscovery = new CheckBox { Text = "读取模型列表", Checked = true, AutoSize = true };
     private readonly Label feedback, keyNote;
-    private readonly Button add, openAi, fetch, addModel, save, remove, syncCodex;
+    private readonly Button add, openAi, fetch, addModel, save, remove, syncCodex, restoreCodex;
 
     public ChannelManager(ChannelStore store) : base("管理生图渠道", 795, 655)
     {
@@ -294,14 +298,19 @@ public sealed class ChannelManager : WorkbenchForm
         LabelAt("API Key", 227, 152, 84, 23);
         keyNote = LabelAt("", 316, 152, 451, 23);
         Place(key, 227, 177, 543, 28);
-        LabelAt("可用于出图的模型（勾选后加入下拉框）", 227, 226, 389, 24);
-        fetch = ButtonAt("测试并读取模型", 627, 215, 143);
-        Place(options, 227, 256, 543, 223);
+        LabelAt("渠道能力", 227, 217, 90, 24);
+        Place(supportsGeneration, 320, 216, 95, 25);
+        Place(supportsReference, 420, 216, 90, 25);
+        Place(supportsDiscovery, 515, 216, 130, 25);
+        LabelAt("可用于出图的模型（勾选后加入下拉框）", 227, 246, 389, 24);
+        fetch = ButtonAt("测试并读取模型", 627, 242, 143);
+        Place(options, 227, 280, 543, 199);
         LabelAt("手动添加模型 ID", 227, 492, 395, 23);
         Place(custom, 227, 525, 390, 28);
         addModel = ButtonAt("添加模型", 627, 519, 143);
         feedback = LabelAt("", 227, 558, 543, 40);
         syncCodex = ButtonAt("同步到 Codex", 227, 605, 160);
+        restoreCodex = ButtonAt("恢复 Codex", 395, 605, 105);
         save = ButtonAt("保存渠道", 627, 605, 143, true);
         remove = ButtonAt("删除渠道", 23, 572, 180);
         var close = ButtonAt("关闭", 509, 605, 107);
@@ -331,10 +340,14 @@ public sealed class ChannelManager : WorkbenchForm
         };
         save.Click += (sender, args) => Save();
         syncCodex.Click += (sender, args) => SyncCodex();
+        restoreCodex.Click += (sender, args) => RestoreCodex();
         remove.Click += (sender, args) => Remove();
         close.Click += (sender, args) => Close();
         FormClosing += (sender, args) => { if (!CanDiscard()) args.Cancel = true; };
         foreach (var text in new[] { name, url, key }) text.TextChanged += (sender, args) => MarkDirty();
+        foreach (var capability in new[] { supportsGeneration, supportsReference, supportsDiscovery })
+            capability.CheckedChanged += (sender, args) => MarkDirty();
+        supportsDiscovery.CheckedChanged += (sender, args) => fetch.Enabled = !fetching && supportsDiscovery.Checked;
         options.ItemCheck += (sender, args) => MarkDirty();
         ReloadList(settings.Channels.Find(channel => channel.Name == settings.Active) ?? settings.Channels.FirstOrDefault());
     }
@@ -360,6 +373,9 @@ public sealed class ChannelManager : WorkbenchForm
         if (channel != null)
             foreach (var id in channel.ModelIds()) options.Items.Add(id, true);
         custom.Clear();
+        supportsGeneration.Checked = channel == null || channel.SupportsGeneration;
+        supportsReference.Checked = channel == null || channel.SupportsReferenceImages;
+        supportsDiscovery.Checked = channel == null || channel.SupportsModelDiscovery;
         feedback.Text = "可读取渠道模型，也可以手动添加供应商提供的模型 ID。";
         loading = false;
         dirty = preset;
@@ -390,6 +406,8 @@ public sealed class ChannelManager : WorkbenchForm
     {
         try
         {
+            if (!supportsDiscovery.Checked)
+                throw new InvalidOperationException("请先启用「读取模型列表」，或手动添加模型 ID。");
             var baseUrl = url.Text.Trim();
             ImageApi.Endpoint(baseUrl);
             var apiKey = SavedKey(baseUrl);
@@ -414,8 +432,9 @@ public sealed class ChannelManager : WorkbenchForm
     private void SetFetching(bool value)
     {
         fetching = value;
-        foreach (var control in new Control[] { list, name, url, key, options, custom, add, openAi, fetch, addModel, save, syncCodex })
+        foreach (var control in new Control[] { list, name, url, key, options, custom, add, openAi, fetch, addModel, save, syncCodex, restoreCodex })
             control.Enabled = !value;
+        fetch.Enabled = !value && supportsDiscovery.Checked;
         remove.Enabled = !value && selected != null;
     }
 
@@ -432,11 +451,14 @@ public sealed class ChannelManager : WorkbenchForm
         feedback.Text = "模型已勾选，保存后可在主窗口选择。";
     }
 
-    private void Save()
+    private bool Save()
     {
         try
         {
             var updated = new Channel { Name = name.Text.Trim(), BaseUrl = url.Text.Trim() };
+            updated.SupportsGeneration = supportsGeneration.Checked;
+            updated.SupportsReferenceImages = supportsReference.Checked;
+            updated.SupportsModelDiscovery = supportsDiscovery.Checked;
             if (updated.Name.Length == 0) throw new ArgumentException("请填写渠道名称。");
             if (settings.Channels.Any(channel => channel != selected &&
                 string.Equals(channel.Name, updated.Name, StringComparison.OrdinalIgnoreCase)))
@@ -454,14 +476,16 @@ public sealed class ChannelManager : WorkbenchForm
                 ? updated.Name : settings.Active;
             Commit(items, active, updated);
             feedback.Text = "已保存 " + updated.Name + "。回到工作台即可选择。";
+            return true;
         }
-        catch (Exception error) { feedback.Text = Program.Message(error); }
+        catch (Exception error) { feedback.Text = Program.Message(error); return false; }
     }
 
     private void SyncCodex()
     {
         try
         {
+            if (dirty && !Save()) return;
             var baseUrl = url.Text.Trim();
             var apiKey = SavedKey(baseUrl);
             if (MessageBox.Show(this,
@@ -472,6 +496,20 @@ public sealed class ChannelManager : WorkbenchForm
             ImageApi.Endpoint(baseUrl);
             CodexConfig.SyncOpenAi(baseUrl, apiKey);
             feedback.Text = "已同步到 Codex。请重启 Codex 后生效。";
+        }
+        catch (Exception error) { feedback.Text = Program.Message(error); }
+    }
+
+    private void RestoreCodex()
+    {
+        if (MessageBox.Show(this,
+            "这会用上一次备份覆盖 Codex 的 config.toml 和 auth.json。现在恢复吗？",
+            "恢复 Codex", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        try
+        {
+            CodexConfig.RestoreBackup();
+            feedback.Text = "已恢复上次 Codex 配置。请重启 Codex 后生效。";
         }
         catch (Exception error) { feedback.Text = Program.Message(error); }
     }

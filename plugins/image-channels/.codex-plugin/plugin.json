@@ -1,6 +1,6 @@
 {
   "name": "image-channels",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "在 Windows 配置和切换 OpenAI Images 兼容渠道，并可同步到 Codex 的 OpenAI provider。",
   "requires_local_executor": true,
   "skills": "./skills/",
