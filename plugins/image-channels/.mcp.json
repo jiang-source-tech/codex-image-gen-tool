@@ -4,7 +4,7 @@
       "command": "cmd.exe",
       "cwd": ".",
       "args": ["/d", "/s", "/c", "call", "launch-mcp.cmd"],
-      "startup_timeout_sec": 10,
+      "startup_timeout_sec": 120,
       "tool_timeout_sec": 450
     }
   }

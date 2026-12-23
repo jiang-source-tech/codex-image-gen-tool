@@ -259,8 +259,9 @@ public static class CodexConfig
         var oldConfig = File.ReadAllText(configPath, Encoding.UTF8);
         var oldAuthExists = File.Exists(authPath);
         var oldAuth = oldAuthExists ? File.ReadAllText(authPath, Encoding.UTF8) : null;
-        var config = SetTopLevel(oldConfig, "model_provider", "openai");
-        config = SetTopLevel(config, "openai_base_url", baseUrl.TrimEnd('/'));
+        // Keep the user's active model provider (for example, a Codex++ gateway)
+        // intact. These OpenAI-specific settings are consumed by image generation.
+        var config = SetTopLevel(oldConfig, "openai_base_url", baseUrl.TrimEnd('/'));
         var auth = new Dictionary<string, object>();
         if (oldAuthExists)
         {

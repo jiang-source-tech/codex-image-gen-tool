@@ -489,13 +489,13 @@ public sealed class ChannelManager : WorkbenchForm
             var baseUrl = url.Text.Trim();
             var apiKey = SavedKey(baseUrl);
             if (MessageBox.Show(this,
-                "这会把 Base URL 和 API Key 写入 Codex，并将 Codex 的当前 provider 切换为 OpenAI。\r\n" +
-                "普通聊天和内置 imagegen 都会使用这套配置。现在同步吗？",
+                "这会把 Base URL 和 API Key 写入 Codex 的 OpenAI 生图配置，保留当前模型 provider。\r\n" +
+                "普通聊天仍使用当前 provider。现在同步吗？",
                 "同步到 Codex", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             ImageApi.Endpoint(baseUrl);
             CodexConfig.SyncOpenAi(baseUrl, apiKey);
-            feedback.Text = "已同步到 Codex。请重启 Codex 后生效。";
+            feedback.Text = "已同步 OpenAI 生图配置，当前模型 provider 未更改。请重启 Codex 后生效。";
         }
         catch (Exception error) { feedback.Text = Program.Message(error); }
     }
