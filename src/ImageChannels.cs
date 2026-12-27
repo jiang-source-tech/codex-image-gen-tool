@@ -65,6 +65,19 @@ public class ChannelStore
             return new JavaScriptSerializer().Deserialize<ChannelSettings>(reader.ReadToEnd());
     }
 
+    // Optional per-user preference; never reorder the settings or persist a failover.
+    public IEnumerable<Channel> Backups(ChannelSettings settings)
+    {
+        var order = Path.Combine(Path.GetDirectoryName(path), "fallback-order.txt");
+        if (!File.Exists(order)) return settings.Channels;
+        var names = File.ReadAllLines(order, Encoding.UTF8).Select(line => line.Trim()).ToList();
+        return settings.Channels.OrderBy(channel =>
+        {
+            var index = names.FindIndex(name => string.Equals(name, channel.Name, StringComparison.OrdinalIgnoreCase));
+            return index < 0 ? int.MaxValue : index;
+        });
+    }
+
     public void Save(ChannelSettings settings)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
@@ -121,6 +134,11 @@ public sealed class ReferenceImage
     }
 }
 
+public sealed class ChannelFailure : Exception
+{
+    public ChannelFailure(string message) : base(message) { }
+}
+
 public static class ImageApi
 {
     private static readonly HttpClient Generation = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
@@ -174,15 +192,25 @@ public static class ImageApi
         var message = error == null || error.error == null ? "" : (error.error.message ?? "");
         message = message.Replace(key, "••••").Replace('\r', ' ').Replace('\n', ' ').Trim();
         if (message.Length > 240) message = message.Substring(0, 240) + "…";
-        throw new InvalidOperationException("渠道返回 HTTP " + (int)response.StatusCode + "。 " + message);
+        var status = (int)response.StatusCode;
+        var detail = "渠道返回 HTTP " + status + "。 " + message;
+        var reason = error == null || error.error == null ? "" :
+            error.error.code + " " + error.error.type + " " + error.error.message;
+        if (Regex.IsMatch(reason, "content.policy|content.filter|safety|moderation|policy.violation|审核|违规|安全策略", RegexOptions.IgnoreCase))
+            throw new InvalidOperationException(detail);
+        // Only retry bad requests known to describe the provider's capabilities.
+        if (status == 401 || status == 402 || status == 404 || status == 405 ||
+            status == 415 || status == 429 || status >= 500 ||
+            ((status == 400 || status == 422) && Regex.IsMatch(reason,
+                "requires a JSON body|HTTPS URLs|multipart|model_not_found|unsupported.model|does not support|不支持参考图",
+                RegexOptions.IgnoreCase)))
+            throw new ChannelFailure(detail);
+        throw new InvalidOperationException(detail);
     }
 
-    public static async Task<Bitmap> Generate(Channel channel, string prompt, string size = null, ReferenceImage reference = null)
+    public static async Task<Bitmap> Generate(Channel channel, string prompt, string model, string size,
+        ReferenceImage reference, CancellationToken token)
     {
-        if (string.IsNullOrWhiteSpace(prompt)) throw new ArgumentException("请填写提示词。");
-        if (!channel.SupportsGeneration) throw new InvalidOperationException("此渠道未启用文生图。");
-        if (reference != null && !channel.SupportsReferenceImages)
-            throw new InvalidOperationException("此渠道未启用参考图生图。");
         string key = ChannelStore.Unprotect(channel.EncryptedKey);
         var json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         var endpoint = Endpoint(channel.BaseUrl);
@@ -190,7 +218,7 @@ public static class ImageApi
         using (var request = new HttpRequestMessage(HttpMethod.Post, endpoint))
         {
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-            var payload = new Dictionary<string, string> { { "model", channel.Model }, { "prompt", prompt } };
+            var payload = new Dictionary<string, string> { { "model", model }, { "prompt", prompt } };
             if (!string.IsNullOrWhiteSpace(size)) payload.Add("size", size.Trim());
             if (reference == null)
                 request.Content = new StringContent(json.Serialize(payload), Encoding.UTF8, "application/json");
@@ -203,22 +231,52 @@ public static class ImageApi
                 file.Headers.ContentType = new MediaTypeHeaderValue("image/" + reference.Format);
                 form.Add(file, "image", "reference." + reference.Format);
             }
-            using (var response = await Generation.SendAsync(request).ConfigureAwait(false))
+            HttpResponseMessage response;
+            try { response = await Generation.SendAsync(request, token).ConfigureAwait(false); }
+            catch (HttpRequestException ex)
             {
-                var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                var network = ex.GetBaseException() as WebException ?? ex.InnerException as WebException;
+                if (network != null && (network.Status == WebExceptionStatus.NameResolutionFailure ||
+                    network.Status == WebExceptionStatus.ConnectFailure))
+                    throw new ChannelFailure("无法连接渠道。");
+                throw new InvalidOperationException("网络中断，无法确认渠道是否已受理，已停止重试。", ex);
+            }
+            using (response)
+            {
+                // JSON is UTF-8. Some gateways declare an invalid charset even for error JSON.
+                var text = Encoding.UTF8.GetString(await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false)).TrimStart('\uFEFF');
                 EnsureSuccess(response, text, key, json);
-                var images = json.Deserialize<ImageResponse>(text);
+                if (response.StatusCode == HttpStatusCode.Accepted)
+                    throw new InvalidOperationException("渠道已受理请求，未重复提交。");
+                ImageResponse images;
+                try { images = json.Deserialize<ImageResponse>(text); }
+                catch (ArgumentException) { throw new ChannelFailure("渠道返回的不是有效的图片响应。"); }
+                catch (InvalidOperationException) { throw new ChannelFailure("渠道返回的不是有效的图片响应。"); }
                 var item = images == null || images.data == null ? null : images.data.FirstOrDefault();
-                if (item == null) throw new InvalidOperationException("渠道没有返回图片。");
+                if (item == null)
+                {
+                    if (images != null && images.error != null)
+                        throw new InvalidOperationException("渠道返回了业务错误，已停止重试。");
+                    throw new ChannelFailure("渠道没有返回图片。");
+                }
                 byte[] bytes;
                 Uri downloadUrl;
                 if (!string.IsNullOrWhiteSpace(item.b64_json))
-                    bytes = Convert.FromBase64String(item.b64_json);
+                {
+                    try { bytes = Convert.FromBase64String(item.b64_json); }
+                    catch (FormatException) { throw new ChannelFailure("渠道返回的图片编码无效。"); }
+                }
                 else if (Uri.TryCreate(item.url, UriKind.Absolute, out downloadUrl) &&
                     (downloadUrl.Scheme == "https" || (downloadUrl.Scheme == "http" && downloadUrl.IsLoopback)) &&
                     string.IsNullOrEmpty(downloadUrl.UserInfo))
-                    bytes = await Downloads.GetByteArrayAsync(downloadUrl).ConfigureAwait(false);
-                else throw new InvalidOperationException("渠道需要返回 data[0].b64_json 或 data[0].url。");
+                {
+                    using (var download = await Downloads.GetAsync(downloadUrl, token).ConfigureAwait(false))
+                    {
+                        download.EnsureSuccessStatusCode();
+                        bytes = await download.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                    }
+                }
+                else throw new ChannelFailure("渠道需要返回 data[0].b64_json 或 data[0].url。");
 
                 using (var stream = new MemoryStream(bytes))
                 {
@@ -229,17 +287,17 @@ public static class ImageApi
                     }
                     catch (ArgumentException)
                     {
-                        throw new InvalidOperationException("无法预览返回的图片，请让渠道返回 PNG 或 JPEG。");
+                        throw new ChannelFailure("无法预览返回的图片，请让渠道返回 PNG 或 JPEG。");
                     }
                 }
             }
         }
     }
 
-    public class ImageResponse { public List<ImageEntry> data { get; set; } }
+    public class ImageResponse : ErrorResponse { public List<ImageEntry> data { get; set; } }
     public class ImageEntry { public string b64_json { get; set; } public string url { get; set; } }
     public class ErrorResponse { public ErrorEntry error { get; set; } }
-    public class ErrorEntry { public string message { get; set; } }
+    public class ErrorEntry { public string message { get; set; } public string code { get; set; } public string type { get; set; } }
     public class ModelResponse { public List<ModelEntry> data { get; set; } }
     public class ModelEntry { public string id { get; set; } }
 }
@@ -335,7 +393,7 @@ public static class Program
 {
     public static string Message(Exception error)
     {
-        if (error is TaskCanceledException) return "渠道响应超时。";
+        if (error is OperationCanceledException) return "请求已取消或超时，未继续尝试其他渠道。";
         if (error is CryptographicException) return "当前 Windows 用户无法解密该密钥，请重新填写并保存。";
         return error.Message;
     }
@@ -344,11 +402,13 @@ public static class Program
     {
         if (args.Length != 4 || args[0] != "--generate")
             throw new ArgumentException("用法：ImageChannels.exe --generate <渠道名；- 使用当前渠道> <UTF-8 提示词文件> <PNG 输出路径>");
-        GenerateToFile(store, args[1] == "-" ? null : args[1], File.ReadAllText(args[2], Encoding.UTF8), args[3]);
+        GenerateToFile(store, args[1] == "-" ? null : args[1], File.ReadAllText(args[2], Encoding.UTF8), args[3],
+            allowFallback: args[1] == "-");
     }
 
-    public static Channel GenerateToFile(ChannelStore store, string channelName, string prompt, string output,
-        string size = null, string model = null, ReferenceImage reference = null)
+    public static object GenerateToFile(ChannelStore store, string channelName, string prompt, string output,
+        string size = null, string model = null, ReferenceImage reference = null, bool allowFallback = false,
+        CancellationToken token = default(CancellationToken))
     {
         var settings = store.Load();
         var requested = string.IsNullOrWhiteSpace(channelName) ? settings.Active : channelName;
@@ -356,19 +416,101 @@ public static class Program
         if (channel == null) throw new ArgumentException(string.IsNullOrWhiteSpace(requested)
             ? "还没有配置当前渠道，请打开生图渠道面板保存一个渠道。"
             : "找不到渠道「" + requested + "」。请从已保存的渠道中选择。");
-        if (!string.IsNullOrWhiteSpace(model))
-        {
-            if (!channel.ModelIds().Contains(model, StringComparer.Ordinal))
-                throw new ArgumentException("渠道「" + channel.Name + "」没有保存模型「" + model + "」。请先在管理渠道中添加它。");
-            channel.Model = model;
-        }
+        if (!string.IsNullOrWhiteSpace(model) && !channel.ModelIds().Contains(model, StringComparer.Ordinal))
+            throw new ArgumentException("渠道「" + channel.Name + "」没有保存模型「" + model + "」。请先在管理渠道中添加它。");
         if (!Directory.Exists(Path.GetDirectoryName(Path.GetFullPath(output))))
             throw new DirectoryNotFoundException("输出目录不存在，请先创建目录。");
-        if (File.Exists(output)) throw new IOException("输出文件已存在。请选择一个新文件名。");
-        using (var image = ImageApi.Generate(channel, prompt, size, reference).GetAwaiter().GetResult())
-        using (var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write))
-            image.Save(file, ImageFormat.Png);
-        return channel;
+        if (File.Exists(output) || Directory.Exists(output)) throw new IOException("输出文件已存在。请选择一个新文件名。");
+        var target = RequestedSize(size);
+        var result = GenerateWithFallback(store, settings, channel, prompt, model, size, reference,
+            allowFallback, token).GetAwaiter().GetResult();
+        using (var image = result.Image)
+        using (var resized = Fit(image, target))
+        {
+            token.ThrowIfCancellationRequested();
+            var final = resized ?? image;
+            using (var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write))
+                final.Save(file, ImageFormat.Png);
+            return new { path = output, channel = result.Channel.Name, model = result.Model,
+                attempts = result.Attempts, size = final.Width + "x" + final.Height,
+                source_size = image.Width + "x" + image.Height };
+        }
+    }
+
+    private static Size RequestedSize(string size)
+    {
+        var match = Regex.Match((size ?? "").Trim(), @"^([0-9]+)[xX]([0-9]+)$");
+        if (!match.Success) return Size.Empty; // Provider-specific aliases, e.g. "auto".
+        int width, height;
+        if (!int.TryParse(match.Groups[1].Value, out width) || !int.TryParse(match.Groups[2].Value, out height)
+            || width < 1 || height < 1 || width > 16384 || height > 16384 || (long)width * height > 67108864)
+            throw new ArgumentException("输出尺寸无效或过大。");
+        return new Size(width, height);
+    }
+
+    private static Bitmap Fit(Bitmap image, Size target)
+    {
+        if (target.IsEmpty || image.Size == target) return null;
+        var result = new Bitmap(target.Width, target.Height);
+        var scale = Math.Min((double)target.Width / image.Width, (double)target.Height / image.Height);
+        int width = Math.Max(1, (int)Math.Round(image.Width * scale));
+        int height = Math.Max(1, (int)Math.Round(image.Height * scale));
+        using (var graphics = Graphics.FromImage(result))
+        using (var attributes = new ImageAttributes())
+        {
+            graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            attributes.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);
+            graphics.DrawImage(image, new Rectangle((target.Width - width) / 2, (target.Height - height) / 2, width, height),
+                0, 0, image.Width, image.Height, GraphicsUnit.Pixel, attributes);
+        }
+        return result;
+    }
+
+    public sealed class GeneratedImage
+    {
+        public Channel Channel;
+        public string Model;
+        public Bitmap Image;
+        public List<string> Attempts = new List<string>();
+    }
+
+    public static async Task<GeneratedImage> GenerateWithFallback(ChannelStore store, ChannelSettings settings, Channel primary, string prompt,
+        string model, string size, ReferenceImage reference, bool allowFallback, CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(prompt)) throw new ArgumentException("请填写提示词。");
+        if (primary == null) throw new ArgumentNullException("primary");
+        var result = new GeneratedImage();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        IEnumerable<Channel> candidates = new[] { primary };
+        if (allowFallback) candidates = candidates.Concat(store.Backups(settings));
+        var failures = new List<string>();
+        foreach (var candidate in candidates)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!seen.Add(candidate.Name)) continue;
+            if (!candidate.SupportsGeneration)
+            { failures.Add(candidate.Name + "：未启用文生图"); continue; }
+            if (reference != null && !candidate.SupportsReferenceImages)
+            { failures.Add(candidate.Name + "：未启用参考图"); continue; }
+            var candidateModel = string.IsNullOrWhiteSpace(model) ? candidate.Model : model;
+            if (string.IsNullOrWhiteSpace(candidateModel) || !candidate.ModelIds().Contains(candidateModel, StringComparer.Ordinal))
+            { failures.Add(candidate.Name + "：没有可用模型"); continue; }
+            try
+            {
+                result.Attempts.Add(candidate.Name);
+                result.Image = await ImageApi.Generate(candidate, prompt, candidateModel, size, reference, token)
+                    .ConfigureAwait(false);
+                result.Channel = candidate;
+                result.Model = candidateModel;
+                return result;
+            }
+            catch (ChannelFailure failure)
+            {
+                failures.Add(candidate.Name + "：" + failure.Message);
+            }
+        }
+        throw new InvalidOperationException((allowFallback ? "所有可尝试渠道均失败：" : "生图失败：") +
+            Environment.NewLine + string.Join(Environment.NewLine, failures));
     }
 
     [STAThread]

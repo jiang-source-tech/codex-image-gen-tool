@@ -69,6 +69,8 @@ public sealed class ImageWindow : WorkbenchForm
     private readonly Label status;
     private readonly Label caption;
     private readonly Button manage, generate, export, pick, remove;
+    private readonly CheckBox fallback = new CheckBox { Text = "故障时将提示词和参考图交给备用渠道", Checked = true, AutoSize = true };
+    private readonly System.Threading.CancellationTokenSource lifetime = new System.Threading.CancellationTokenSource();
     private readonly PictureBox thumbnail = new PictureBox { BackColor = Edge, SizeMode = PictureBoxSizeMode.Zoom };
     private ReferenceImage reference;
     private bool loading, busy;
@@ -79,6 +81,7 @@ public sealed class ImageWindow : WorkbenchForm
     {
         this.store = store;
         Place(new Label { Text = "生图工作台", Font = new Font(Font.FontFamily, 25F, FontStyle.Bold) }, 24, 12, 315, 50);
+        Place(fallback, 336, 26, 535, 28);
         manage = ButtonAt("管理渠道", 753, 79, 122);
         LabelAt("渠道", 25, 61, 110, 21);
         Place(channels, 25, 86, 242, 30);
@@ -127,6 +130,8 @@ public sealed class ImageWindow : WorkbenchForm
         };
         FormClosed += (sender, args) =>
         {
+            lifetime.Cancel();
+            lifetime.Dispose();
             if (preview.Image != null) preview.Image.Dispose();
             if (thumbnail.Image != null) thumbnail.Image.Dispose();
         };
@@ -220,6 +225,7 @@ public sealed class ImageWindow : WorkbenchForm
 
     private void UpdateButtons()
     {
+        fallback.Enabled = !busy;
         pick.Enabled = !busy && (Current == null || Current.SupportsReferenceImages);
         remove.Enabled = !busy && reference != null;
         channels.Enabled = !busy && channels.Items.Count > 0;
@@ -239,13 +245,15 @@ public sealed class ImageWindow : WorkbenchForm
         status.Text = "正在使用 " + channel.Model + " 生成…";
         try
         {
-            var image = await ImageApi.Generate(channel, prompt.Text.Trim(), reference: reference);
+            var result = await Program.GenerateWithFallback(store, settings, channel, prompt.Text.Trim(),
+                null, null, reference, fallback.Checked, lifetime.Token);
+            var image = result.Image;
             if (IsDisposed) { image.Dispose(); return; }
             var previous = preview.Image;
             preview.Image = image;
             if (previous != null) previous.Dispose();
-            caption.Text = channel.Name + "  ·  " + channel.Model + "  ·  " + image.Width + " × " + image.Height;
-            status.Text = "生成完成";
+            caption.Text = result.Channel.Name + "  ·  " + result.Model + "  ·  " + image.Width + " × " + image.Height;
+            status.Text = "生成完成：" + string.Join(" → ", result.Attempts);
         }
         catch (Exception error) { if (!IsDisposed) status.Text = Program.Message(error); }
         finally { busy = false; if (!IsDisposed) UpdateButtons(); }

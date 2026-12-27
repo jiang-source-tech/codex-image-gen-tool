@@ -15,6 +15,8 @@ public sealed class ImageMcp
     private readonly ChannelStore store;
     private readonly StreamWriter output;
     private readonly object outputLock = new object();
+    private readonly ConcurrentDictionary<object, CancellationTokenSource> calls =
+        new ConcurrentDictionary<object, CancellationTokenSource>();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<Dictionary<string, object>>> pending =
         new ConcurrentDictionary<string, TaskCompletionSource<Dictionary<string, object>>>();
     private bool supportsForms;
@@ -46,9 +48,20 @@ public sealed class ImageMcp
             catch (ArgumentException) { Send(Error(null, -32700, "Invalid JSON")); continue; }
             catch (InvalidOperationException) { Send(Error(null, -32700, "Invalid JSON")); continue; }
             if (request == null) { Send(Error(null, -32600, "Invalid request")); continue; }
-            object id;
-            if (!request.TryGetValue("id", out id)) continue;
             var method = StringField(request, "method");
+            object id;
+            if (!request.TryGetValue("id", out id))
+            {
+                var args = ObjectField(request, "params");
+                CancellationTokenSource active;
+                if (method == "notifications/cancelled" && args != null && args.TryGetValue("requestId", out id)
+                    && id != null && calls.TryGetValue(id, out active))
+                {
+                    try { active.Cancel(); }
+                    catch (ObjectDisposedException) { } // The call just completed.
+                }
+                continue;
+            }
             if (method == null)
             {
                 TaskCompletionSource<Dictionary<string, object>> completion;
@@ -58,7 +71,7 @@ public sealed class ImageMcp
             if (method == "tools/call")
             {
                 running.RemoveAll(task => task.IsCompleted);
-                running.Add(Task.Run(() => Send(Handle(id, method, ObjectField(request, "params")))));
+                running.Add(RunCall(id, ObjectField(request, "params")));
             }
             else Send(Handle(id, method, ObjectField(request, "params")));
         }
@@ -66,12 +79,23 @@ public sealed class ImageMcp
         Task.WaitAll(running.ToArray());
     }
 
+    private async Task RunCall(object id, Dictionary<string, object> parameters)
+    {
+        using (var source = new CancellationTokenSource(TimeSpan.FromSeconds(430)))
+        {
+            if (id == null || !calls.TryAdd(id, source)) { Send(Error(id, -32600, "Invalid call id")); return; }
+            try { await Task.Run(() => Send(Handle(id, "tools/call", parameters, source.Token))); }
+            finally { CancellationTokenSource ignored; calls.TryRemove(id, out ignored); }
+        }
+    }
+
     private void Send(object message)
     {
         lock (outputLock) output.WriteLine(new JavaScriptSerializer().Serialize(message));
     }
 
-    private object Handle(object id, string method, Dictionary<string, object> parameters)
+    private object Handle(object id, string method, Dictionary<string, object> parameters,
+        CancellationToken token = default(CancellationToken))
     {
         object result;
         switch (method)
@@ -87,7 +111,7 @@ public sealed class ImageMcp
                     protocolVersion = version == "2024-11-05" || version == "2025-03-26" || version == "2025-06-18"
                         ? version : "2025-11-25",
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "image-channels", version = "1.4.2" }
+                    serverInfo = new { name = "image-channels", version = "1.5.0" }
                 };
                 break;
             case "ping":
@@ -103,10 +127,11 @@ public sealed class ImageMcp
                         new Dictionary<string, object> {
                             { "channel", Text("可选。限定在已保存的某个渠道里选择模型。") }
                         }),
-                    Tool("generate_image", "通过指定渠道生成一张图并保存为 PNG。省略渠道时使用面板当前选中的渠道。",
+                    Tool("generate_image", "生成 PNG。默认从当前渠道开始，渠道故障时依次尝试其他已保存的可用渠道，返回实际渠道及尝试顺序。",
                         new Dictionary<string, object> {
                             { "prompt", Text("用户的生图提示词。") },
-                            { "reference_path", Text("用户指定的 PNG 或 JPEG 参考图绝对路径。将图片发送至所选渠道。") },
+                            { "reference_path", Text("PNG 或 JPEG 参考图绝对路径。自动切换时也会把同一张图发给备用渠道。") },
+                            { "allow_fallback", new { type = "boolean", description = "允许将提示词和参考图发送到备用渠道。默认开启；指定渠道或选模时默认关闭。设为 false 限定单渠道。" } },
                             { "choose_reference", new { type = "boolean", description = "打开 Windows 文件选择器，让用户选择本次参考图。与 reference_path 二选一。" } },
                             { "output_path", Text("现有输出目录中的绝对 Windows 文件路径，必须以 .png 结尾且文件尚不存在。") },
                             { "channel", Text("可选。面板中已保存的渠道名。") },
@@ -118,7 +143,7 @@ public sealed class ImageMcp
                 } };
                 break;
             case "tools/call":
-                try { result = Call(StringField(parameters, "name"), ObjectField(parameters, "arguments")); }
+                try { result = Call(StringField(parameters, "name"), ObjectField(parameters, "arguments"), token); }
                 catch (Exception error) { result = TextResult(Program.Message(error), true); }
                 break;
             default:
@@ -127,7 +152,7 @@ public sealed class ImageMcp
         return new { jsonrpc = "2.0", id = id, result = result };
     }
 
-    private object Call(string tool, Dictionary<string, object> arguments)
+    private object Call(string tool, Dictionary<string, object> arguments, CancellationToken token)
     {
         var json = new JavaScriptSerializer();
         var channel = StringField(arguments, "channel");
@@ -190,8 +215,16 @@ public sealed class ImageMcp
                     reference = picker.GetAwaiter().GetResult();
                     if (reference == null) return Cancelled();
                 }
-                var chosen = Program.GenerateToFile(store, channel, prompt, output, StringField(arguments, "size"), model, reference);
-                return TextResult(json.Serialize(new { path = output, channel = chosen.Name, model = chosen.Model }), false);
+                var fallback = string.IsNullOrWhiteSpace(channel);
+                object option;
+                if (arguments.TryGetValue("allow_fallback", out option))
+                {
+                    if (!(option is bool)) throw new ArgumentException("allow_fallback 必须是布尔值。");
+                    fallback = (bool)option;
+                }
+                var generated = Program.GenerateToFile(store, channel, prompt, output, StringField(arguments, "size"),
+                    model, reference, fallback, token);
+                return TextResult(json.Serialize(generated), false);
             default:
                 throw new ArgumentException("找不到工具：" + tool);
         }
